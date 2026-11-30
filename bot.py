@@ -60,37 +60,27 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl"
 ]
 
-cached_channels = None
 sessions = {}
 
 def get_channels():
-    global cached_channels
-    if cached_channels is not None:
-        return cached_channels
-        
     env_channels = os.getenv("CHANNELS_JSON")
     if env_channels:
         try:
-            cached_channels = json.loads(env_channels)
-            return cached_channels
+            return json.loads(env_channels)
         except Exception as e:
             logging.error(f"Error loading CHANNELS_JSON: {e}")
             
     if os.path.exists(CHANNELS_FILE):
         try:
             with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-                cached_channels = json.load(f)
-                return cached_channels
+                return json.load(f)
         except Exception as e:
             logging.error(f"Error loading channels: {e}")
             
-    cached_channels = []
-    return cached_channels
+    return []
 
 def save_channels_everywhere(channels):
-    global cached_channels
-    cached_channels = channels
-    
+    os.environ["CHANNELS_JSON"] = json.dumps(channels)
     try:
         with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
             json.dump(channels, f, indent=2, ensure_ascii=False)
