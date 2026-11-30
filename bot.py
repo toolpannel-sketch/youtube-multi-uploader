@@ -2,17 +2,23 @@ import os
 import json
 import logging
 import threading
+import urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 from telebot.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+import requests
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from google_auth_oauthlib.flow import Flow
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9213376260:AAF1DgMsR3awOVIzxqOGB-JynpdCKOkij8I")
+RENDER_TOKEN = os.getenv("RENDER_TOKEN", "rnd_nq6VdyD11LwWQbxba4l2Q7xlou7j")
+RENDER_SERVICE_ID = os.getenv("RENDER_SERVICE_ID", "srv-dc6ierp7lnhs73f97kkg")
+
 bot = telebot.TeleBot(BOT_TOKEN)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,25 +26,81 @@ CHANNELS_FILE = os.path.join(BASE_DIR, "channels_tokens.json")
 TEMP_DIR = os.path.join(BASE_DIR, "temp_downloads")
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-# User session: chat_id -> dict
+CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "1069464746551-aihuvrbb8emc11rqjk20kmb8quv7443u.apps.googleusercontent.com")
+CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+
+CLIENT_CONFIG = {
+    "installed": {
+        "client_id": CLIENT_ID,
+        "project_id": "green-area-516219-e1",
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+        "client_secret": CLIENT_SECRET,
+        "redirect_uris": ["http://localhost"]
+    }
+}
+
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly"
+]
+
+# In-memory storage / cache
+cached_channels = None
 sessions = {}
 
 def get_channels():
+    global cached_channels
+    if cached_channels is not None:
+        return cached_channels
+        
     env_channels = os.getenv("CHANNELS_JSON")
     if env_channels:
         try:
-            return json.loads(env_channels)
+            cached_channels = json.loads(env_channels)
+            return cached_channels
         except Exception as e:
             logging.error(f"Error parsing CHANNELS_JSON env: {e}")
             
-    if not os.path.exists(CHANNELS_FILE):
-        return []
+    if os.path.exists(CHANNELS_FILE):
+        try:
+            with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
+                cached_channels = json.load(f)
+                return cached_channels
+        except Exception as e:
+            logging.error(f"Error loading channels: {e}")
+            
+    cached_channels = []
+    return cached_channels
+
+def save_channels_everywhere(channels):
+    global cached_channels
+    cached_channels = channels
+    
+    # Save locally
     try:
-        with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
+            json.dump(channels, f, indent=2, ensure_ascii=False)
     except Exception as e:
-        logging.error(f"Error loading channels: {e}")
-        return []
+        logging.error(f"Could not save local channels file: {e}")
+        
+    # Update Render env-var if running in cloud
+    if RENDER_TOKEN and RENDER_SERVICE_ID:
+        try:
+            headers = {
+                'Authorization': f'Bearer {RENDER_TOKEN}',
+                'Accept': 'application/json',
+                'Content-Type': 'application/json'
+            }
+            payload = [
+                {'key': 'BOT_TOKEN', 'value': BOT_TOKEN},
+                {'key': 'CHANNELS_JSON', 'value': json.dumps(channels)}
+            ]
+            requests.put(f'https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars', headers=headers, json=payload, timeout=5)
+            logging.info("Updated Render env-vars with new channel.")
+        except Exception as e:
+            logging.error(f"Failed to update Render env-vars: {e}")
 
 def get_youtube_service(ch_data):
     creds = Credentials(
@@ -47,11 +109,7 @@ def get_youtube_service(ch_data):
         token_uri=ch_data.get("token_uri", "https://oauth2.googleapis.com/token"),
         client_id=ch_data["client_id"],
         client_secret=ch_data["client_secret"],
-        scopes=ch_data.get("scopes", [
-            "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.force-ssl",
-            "https://www.googleapis.com/auth/youtube"
-        ])
+        scopes=ch_data.get("scopes", SCOPES)
     )
     creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
@@ -133,27 +191,161 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
         "hold_active": hold_active
     }
 
-# --- Telegram Bot Handlers (English) ---
+# --- Telegram Bot Handlers ---
 
-@bot.message_handler(commands=['start', 'help'])
+def get_main_menu_markup():
+    markup = ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row(KeyboardButton("📹 Upload Video"), KeyboardButton("➕ Add Channel"))
+    markup.row(KeyboardButton("📢 View Channels"), KeyboardButton("❌ Cancel / Later"))
+    return markup
+
+@bot.message_handler(commands=['start', 'help', 'menu'])
 def start_cmd(message):
     cid = message.chat.id
     channels = get_channels()
-    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-    markup.add(KeyboardButton("Yes, upload video"), KeyboardButton("No, later"))
     
-    bot.send_message(
-        cid,
-        f"👋 *Welcome to YouTube Multi-Channel Uploader Bot!*\n\n"
+    text = (
+        "👋 *Welcome to YouTube Multi-Channel Uploader Bot!*\n\n"
         f"📊 *Connected Channels:* {len(channels)}\n\n"
-        "Do you want to upload a new video?",
-        reply_markup=markup,
-        parse_mode='Markdown'
+        "Choose an action below to get started:"
     )
+    bot.send_message(cid, text, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text in ["Yes, upload video", "/upload"])
+# Command and Button for Viewing Channels
+@bot.message_handler(commands=['channels', 'channel'])
+@bot.message_handler(func=lambda m: m.text in ["📢 View Channels", "Channels", "View Channels"])
+def list_channels_cmd(message):
+    cid = message.chat.id
+    channels = get_channels()
+    if not channels:
+        bot.send_message(
+            cid,
+            "⚠️ *No YouTube channels connected yet.*\n\nClick *➕ Add Channel* below to connect your first channel!",
+            reply_markup=get_main_menu_markup(),
+            parse_mode='Markdown'
+        )
+        return
+        
+    text = f"📢 *Total Connected Channels ({len(channels)}):*\n\n"
+    for i, ch in enumerate(channels, 1):
+        name = ch.get('channel_title', f'Channel #{i}')
+        cid_str = ch.get('channel_id', 'N/A')
+        text += f"{i}. 🎬 *{name}*\n    ID: `{cid_str}`\n\n"
+        
+    bot.send_message(cid, text, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
+
+# Command and Button for Adding a Channel
+@bot.message_handler(commands=['addchannel', 'add_channel'])
+@bot.message_handler(func=lambda m: m.text in ["➕ Add Channel", "Add Channel", "Add New Channel"])
+def add_channel_prompt(message):
+    cid = message.chat.id
+    sessions[cid] = {'step': 'awaiting_auth_code'}
+    
+    flow = Flow.from_client_config(
+        CLIENT_CONFIG,
+        scopes=SCOPES,
+        redirect_uri="http://localhost"
+    )
+    auth_url, _ = flow.authorization_url(
+        access_type='offline',
+        prompt='consent'
+    )
+    
+    text = (
+        "➕ *Connect a New YouTube Channel (Mobile-Friendly)*\n\n"
+        "Follow these 3 simple steps on your phone:\n\n"
+        f"1️⃣ Click this link to open in your browser:\n[👉 Click Here to Authorize Google Account]({auth_url})\n\n"
+        "2️⃣ Choose your Google Account, select your YouTube Channel, and click **Allow**.\n\n"
+        "3️⃣ After allowing, the browser will redirect to a page starting with `http://localhost/?code=...` (or show 'Can't reach page').\n"
+        "👉 **Copy that full URL or the code string from your address bar and paste it here:**"
+    )
+    bot.send_message(cid, text, reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown', disable_web_page_preview=True)
+
+# Handler for processing Auth Code
+@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_auth_code', content_types=['text'])
+def process_auth_code(message):
+    cid = message.chat.id
+    raw_text = message.text.strip()
+    
+    if raw_text.lower() in ['cancel', '/cancel']:
+        sessions.pop(cid, None)
+        bot.send_message(cid, "❌ Channel connection cancelled.", reply_markup=get_main_menu_markup())
+        return
+        
+    # Extract code if full URL was pasted
+    code = raw_text
+    if 'code=' in raw_text:
+        parsed = urllib.parse.urlparse(raw_text)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if 'code' in qs:
+            code = qs['code'][0]
+            
+    wait_msg = bot.send_message(cid, "⏳ Verifying authorization with Google, please wait...")
+    
+    try:
+        flow = Flow.from_client_config(
+            CLIENT_CONFIG,
+            scopes=SCOPES,
+            redirect_uri="http://localhost"
+        )
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        
+        ch_title = f"Channel #{len(get_channels()) + 1}"
+        ch_id = f"ch_{int(creds.expiry.timestamp() if creds.expiry else 0)}"
+        
+        try:
+            yt = build('youtube', 'v3', credentials=creds)
+            res = yt.channels().list(mine=True, part='snippet').execute()
+            items = res.get('items', [])
+            if items:
+                ch_title = items[0]['snippet']['title']
+                ch_id = items[0]['id']
+        except Exception as e:
+            logging.info(f"Could not auto-fetch title: {e}")
+            
+        token_data = {
+            "channel_title": ch_title,
+            "channel_id": ch_id,
+            "refresh_token": creds.refresh_token,
+            "token_uri": creds.token_uri,
+            "client_id": creds.client_id,
+            "client_secret": creds.client_secret,
+            "scopes": creds.scopes
+        }
+        
+        channels = get_channels()
+        channels.append(token_data)
+        save_channels_everywhere(channels)
+        
+        sessions.pop(cid, None)
+        bot.edit_message_text(
+            f"🎉 *Success! New Channel Connected!*\n\n"
+            f"🎬 *Title:* {ch_title}\n"
+            f"🆔 *Channel ID:* `{ch_id}`\n"
+            f"📊 *Total Connected Channels:* {len(channels)}",
+            chat_id=cid,
+            message_id=wait_msg.message_id,
+            parse_mode='Markdown'
+        )
+        bot.send_message(cid, "You can now upload videos to this channel too!", reply_markup=get_main_menu_markup())
+    except Exception as e:
+        logging.error(f"Failed to fetch token: {e}")
+        bot.edit_message_text(
+            f"❌ *Authorization Failed:* {e}\n\nPlease make sure you copied the correct code from the address bar, or send /addchannel to try again.",
+            chat_id=cid,
+            message_id=wait_msg.message_id,
+            parse_mode='Markdown'
+        )
+
+# Video Upload Flow
+@bot.message_handler(func=lambda m: m.text in ["📹 Upload Video", "Yes, upload video", "/upload"])
 def ask_video(message):
     cid = message.chat.id
+    channels = get_channels()
+    if not channels:
+        bot.send_message(cid, "⚠️ Please add at least one channel first using '➕ Add Channel'.", reply_markup=get_main_menu_markup())
+        return
     sessions[cid] = {'step': 'awaiting_video'}
     bot.send_message(
         cid,
@@ -162,9 +354,11 @@ def ask_video(message):
         parse_mode='Markdown'
     )
 
-@bot.message_handler(func=lambda m: m.text == "No, later")
-def cancel_start(message):
-    bot.send_message(message.chat.id, "Understood! Whenever you're ready, just send /start or /upload.", reply_markup=ReplyKeyboardRemove())
+@bot.message_handler(func=lambda m: m.text in ["❌ Cancel / Later", "No, later", "/cancel"])
+def cancel_action(message):
+    cid = message.chat.id
+    sessions.pop(cid, None)
+    bot.send_message(message.chat.id, "Operation cancelled. Ready whenever you are!", reply_markup=get_main_menu_markup())
 
 @bot.message_handler(content_types=['video', 'document'], func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_video')
 def receive_video(message):
@@ -326,7 +520,6 @@ def receive_comment_and_execute(message):
         )
         bot.send_message(cid, summary, parse_mode='Markdown')
         
-    # Cleanup temp files
     try:
         if video_path and os.path.exists(video_path): os.remove(video_path)
         if thumb_path and os.path.exists(thumb_path): os.remove(thumb_path)
@@ -334,9 +527,9 @@ def receive_comment_and_execute(message):
         pass
         
     del sessions[cid]
-    bot.send_message(cid, "🎉 *Upload completed successfully on all channels!*", parse_mode='Markdown')
+    bot.send_message(cid, "🎉 *Upload completed successfully on all channels!*", reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
-# --- Health check server for Render ---
+# --- Health Check Server for Render ---
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
