@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import threading
+import time
 import re
 import html
 import urllib.parse
@@ -494,12 +495,12 @@ def receive_video(message):
         bot.edit_message_text(
             "✅ <b>Video received!</b>\n\n"
             "🖼️ Now send the <b>Thumbnail (Image)</b>\n"
-            "(or click /skip below to continue without a thumbnail):",
+            "(or tap /skip below to continue without a thumbnail):",
             chat_id=cid,
             message_id=wait_msg.message_id,
-            reply_markup=markup,
             parse_mode='HTML'
         )
+        bot.send_message(cid, "Choose an option:", reply_markup=markup)
     except Exception as e:
         bot.edit_message_text(f"❌ Download error: {html.escape(str(e))}", chat_id=cid, message_id=wait_msg.message_id)
 
@@ -728,9 +729,12 @@ class HealthHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+class ReusableHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ReusableHTTPServer(("0.0.0.0", port), HealthHandler)
     logging.info(f"Health check running on port {port}")
     server.serve_forever()
 
@@ -738,4 +742,9 @@ if __name__ == "__main__":
     t = threading.Thread(target=run_health_server, daemon=True)
     t.start()
     logging.info("Telegram Bot started listening...")
-    bot.infinity_polling(skip_pending=True)
+    while True:
+        try:
+            bot.polling(non_stop=True, skip_pending=False, timeout=20)
+        except Exception as e:
+            logging.warning(f"Telegram polling warning: {e}. Retrying in 5 seconds...")
+            time.sleep(5)
