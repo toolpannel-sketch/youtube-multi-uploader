@@ -19,15 +19,15 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9213376260:AAF1DgMsR3awOVIzxqOGB-JynpdCKOkij
 RENDER_TOKEN = os.getenv("RENDER_TOKEN", "rnd_nq6VdyD11LwWQbxba4l2Q7xlou7j")
 RENDER_SERVICE_ID = os.getenv("RENDER_SERVICE_ID", "srv-dc6ierp7lnhs73f97kkg")
 
+CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "1069464746551-aihuvrbb8emc11rqjk20kmb8quv7443u.apps.googleusercontent.com")
+CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+
 bot = telebot.TeleBot(BOT_TOKEN)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHANNELS_FILE = os.path.join(BASE_DIR, "channels_tokens.json")
 TEMP_DIR = os.path.join(BASE_DIR, "temp_downloads")
 os.makedirs(TEMP_DIR, exist_ok=True)
-
-CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "1069464746551-aihuvrbb8emc11rqjk20kmb8quv7443u.apps.googleusercontent.com")
-CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 
 CLIENT_CONFIG = {
     "installed": {
@@ -46,7 +46,6 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly"
 ]
 
-# In-memory storage / cache
 cached_channels = None
 sessions = {}
 
@@ -78,14 +77,12 @@ def save_channels_everywhere(channels):
     global cached_channels
     cached_channels = channels
     
-    # Save locally
     try:
         with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
             json.dump(channels, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logging.error(f"Could not save local channels file: {e}")
         
-    # Update Render env-var if running in cloud
     if RENDER_TOKEN and RENDER_SERVICE_ID:
         try:
             headers = {
@@ -191,7 +188,7 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
         "hold_active": hold_active
     }
 
-# --- Telegram Bot Handlers ---
+# --- Telegram Bot Menus & Handlers ---
 
 def get_main_menu_markup():
     markup = ReplyKeyboardMarkup(resize_keyboard=True)
@@ -202,6 +199,7 @@ def get_main_menu_markup():
 @bot.message_handler(commands=['start', 'help', 'menu'])
 def start_cmd(message):
     cid = message.chat.id
+    sessions.pop(cid, None)
     channels = get_channels()
     
     text = (
@@ -211,11 +209,11 @@ def start_cmd(message):
     )
     bot.send_message(cid, text, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
-# Command and Button for Viewing Channels
 @bot.message_handler(commands=['channels', 'channel'])
 @bot.message_handler(func=lambda m: m.text in ["📢 View Channels", "Channels", "View Channels"])
 def list_channels_cmd(message):
     cid = message.chat.id
+    sessions.pop(cid, None)
     channels = get_channels()
     if not channels:
         bot.send_message(
@@ -234,7 +232,22 @@ def list_channels_cmd(message):
         
     bot.send_message(cid, text, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
-# Command and Button for Adding a Channel
+@bot.message_handler(func=lambda m: m.text in ["📹 Upload Video", "Upload Video", "/upload", "Yes, upload video"])
+def ask_video(message):
+    cid = message.chat.id
+    sessions.pop(cid, None)
+    channels = get_channels()
+    if not channels:
+        bot.send_message(cid, "⚠️ Please add at least one channel first using '➕ Add Channel'.", reply_markup=get_main_menu_markup())
+        return
+    sessions[cid] = {'step': 'awaiting_video'}
+    bot.send_message(
+        cid,
+        "📹 *Please send the Video file:*",
+        reply_markup=ReplyKeyboardRemove(),
+        parse_mode='Markdown'
+    )
+
 @bot.message_handler(commands=['addchannel', 'add_channel'])
 @bot.message_handler(func=lambda m: m.text in ["➕ Add Channel", "Add Channel", "Add New Channel"])
 def add_channel_prompt(message):
@@ -256,23 +269,36 @@ def add_channel_prompt(message):
         "Follow these 3 simple steps on your phone:\n\n"
         f"1️⃣ Click this link to open in your browser:\n[👉 Click Here to Authorize Google Account]({auth_url})\n\n"
         "2️⃣ Choose your Google Account, select your YouTube Channel, and click **Allow**.\n\n"
-        "3️⃣ After allowing, the browser will redirect to a page starting with `http://localhost/?code=...` (or show 'Can't reach page').\n"
-        "👉 **Copy that full URL or the code string from your address bar and paste it here:**"
+        "3️⃣ After allowing, the browser will redirect to a page starting with `http://localhost/?code=...` (it may show 'Site can't be reached').\n"
+        "👉 **Copy that full URL or the code string from your address bar and paste it here:**\n\n"
+        "*(Or type 'cancel' to go back)*"
     )
     bot.send_message(cid, text, reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown', disable_web_page_preview=True)
 
-# Handler for processing Auth Code
+@bot.message_handler(func=lambda m: m.text in ["❌ Cancel / Later", "No, later", "/cancel", "cancel", "Cancel"])
+def cancel_action(message):
+    cid = message.chat.id
+    sessions.pop(cid, None)
+    bot.send_message(message.chat.id, "Operation cancelled. Ready whenever you are!", reply_markup=get_main_menu_markup())
+
+# Auth Code Processor with check against menu buttons
 @bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_auth_code', content_types=['text'])
 def process_auth_code(message):
     cid = message.chat.id
     raw_text = message.text.strip()
     
-    if raw_text.lower() in ['cancel', '/cancel']:
+    # Check if user sent a menu action instead of code
+    if raw_text in ["📹 Upload Video", "Upload Video", "Yes, upload video", "/upload"]:
         sessions.pop(cid, None)
-        bot.send_message(cid, "❌ Channel connection cancelled.", reply_markup=get_main_menu_markup())
-        return
+        return ask_video(message)
+    elif raw_text in ["📢 View Channels", "Channels", "View Channels", "/channels"]:
+        sessions.pop(cid, None)
+        return list_channels_cmd(message)
+    elif raw_text in ["➕ Add Channel", "Add Channel", "/addchannel"]:
+        return add_channel_prompt(message)
+    elif raw_text in ["❌ Cancel / Later", "cancel", "/cancel"]:
+        return cancel_action(message)
         
-    # Extract code if full URL was pasted
     code = raw_text
     if 'code=' in raw_text:
         parsed = urllib.parse.urlparse(raw_text)
@@ -338,28 +364,7 @@ def process_auth_code(message):
             parse_mode='Markdown'
         )
 
-# Video Upload Flow
-@bot.message_handler(func=lambda m: m.text in ["📹 Upload Video", "Yes, upload video", "/upload"])
-def ask_video(message):
-    cid = message.chat.id
-    channels = get_channels()
-    if not channels:
-        bot.send_message(cid, "⚠️ Please add at least one channel first using '➕ Add Channel'.", reply_markup=get_main_menu_markup())
-        return
-    sessions[cid] = {'step': 'awaiting_video'}
-    bot.send_message(
-        cid,
-        "📹 *Please send the Video file:*",
-        reply_markup=ReplyKeyboardRemove(),
-        parse_mode='Markdown'
-    )
-
-@bot.message_handler(func=lambda m: m.text in ["❌ Cancel / Later", "No, later", "/cancel"])
-def cancel_action(message):
-    cid = message.chat.id
-    sessions.pop(cid, None)
-    bot.send_message(message.chat.id, "Operation cancelled. Ready whenever you are!", reply_markup=get_main_menu_markup())
-
+# Video Receive Handler
 @bot.message_handler(content_types=['video', 'document'], func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_video')
 def receive_video(message):
     cid = message.chat.id
