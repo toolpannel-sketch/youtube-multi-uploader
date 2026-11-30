@@ -177,10 +177,15 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
                 raise ce
             logging.warning(f"Could not check channel info on {ch_title}: {ce}")
 
+        # Ensure pinned comment / link is also preserved in description
+        final_desc = description
+        if pinned_comment and pinned_comment.strip() and pinned_comment.strip() not in final_desc:
+            final_desc = f"{description}\n\n📌 Link / Pinned Note:\n{pinned_comment.strip()}".strip()
+
         body = {
             'snippet': {
                 'title': title,
-                'description': description,
+                'description': final_desc,
                 'tags': tags,
                 'categoryId': '22'
             },
@@ -222,8 +227,15 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
         elif not thumb_path:
             thumb_status_str = "⏭️ Skipped (None attached)"
             
+        comment_status_str = "⏭️ Skipped"
         if video_id and pinned_comment:
             comment_posted, hold_active = post_pinned_comment_and_hold(youtube, video_id, pinned_comment)
+            if comment_posted:
+                comment_status_str = "✅ Success"
+            else:
+                comment_status_str = "⏭️ Skipped (Added to Description)"
+        elif not pinned_comment:
+            comment_status_str = "⏭️ None (Skipped)"
             
     except Exception as e:
         err_reason = str(e)
@@ -240,6 +252,7 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
         "thumb_uploaded": thumb_uploaded,
         "thumb_status_str": thumb_status_str,
         "comment_posted": comment_posted,
+        "comment_status_str": comment_status_str,
         "hold_active": hold_active,
         "error": err_reason
     }
@@ -622,22 +635,35 @@ def receive_desc(message):
         parse_mode='HTML'
     )
 
+def parse_tags_clean(txt):
+    if not txt or txt.strip().lower() == 'skip':
+        return []
+    s = txt.replace('\n', ',').replace(';', ',').replace('|', ',')
+    if ',' in s:
+        parts = [p.strip() for p in s.split(',') if p.strip()]
+    else:
+        parts = [p.strip() for p in s.split() if p.strip()]
+        
+    cleaned = []
+    for p in parts:
+        tag = p.lstrip('#').strip()
+        if tag and tag not in cleaned:
+            cleaned.append(tag)
+    return cleaned
+
 @bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_tags', content_types=['text'])
 def receive_tags(message):
     cid = message.chat.id
     txt = message.text.strip()
-    if txt.lower() == 'skip':
-        tags = []
-    else:
-        tags = [t.strip().replace('#', '') for t in txt.replace('\n', ',').split(',') if t.strip()]
+    tags = parse_tags_clean(txt)
     sessions[cid]['tags'] = tags
     sessions[cid]['step'] = 'awaiting_pinned_comment'
     bot.send_message(
         cid,
-        "✅ <b>Tags saved!</b>\n\n"
-        "📌 Now send your <b>Pinned Comment</b> (your link comment):\n"
-        "This comment will be pinned to the top and all other comments will be set to 'Hold All'.\n"
-        "(Send 'skip' if you do not want a pinned comment)",
+        f"✅ <b>Tags saved! ({len(tags)} tags recognized)</b>\n\n"
+        "📌 Now send your <b>Pinned Comment / Link Comment</b>:\n"
+        "(This link will also be automatically added to the description so viewers can always find it)\n"
+        "(Send 'skip' if you don't want a comment)",
         parse_mode='HTML'
     )
 
@@ -739,7 +765,7 @@ def execute_upload_after_confirm(message):
             f"🖼️ Thumbnail: {res.get('thumb_status_str', '⏭️ Skipped')}\n"
             f"📝 Description: {'✅ Success' if res['video_uploaded'] else '⏭️ Skipped'}\n"
             f"🏷️ Tags: {'✅ Success (' + str(len(tags)) + ' tags)' if res['video_uploaded'] else '⏭️ Skipped'}\n"
-            f"📌 Pinned Comment: {'✅ Success' if res['comment_posted'] else ('⏭️ Skipped' if not pinned_comment else '⚠️ Failed')}\n"
+            f"📌 Pinned Comment: {res.get('comment_status_str', '⏭️ Skipped')}\n"
             f"🔒 Hold All Comments: {'✅ Active' if res['hold_active'] else '⚠️ Default'}\n\n"
             f"{link_str}"
         )
