@@ -188,13 +188,50 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
         "hold_active": hold_active
     }
 
-# --- Telegram Bot Menus & Handlers ---
+# --- Telegram Bot Menus ---
 
 def get_main_menu_markup():
     markup = ReplyKeyboardMarkup(resize_keyboard=True)
     markup.row(KeyboardButton("📹 Upload Video"), KeyboardButton("➕ Add Channel"))
     markup.row(KeyboardButton("📢 View Channels"), KeyboardButton("❌ Cancel / Later"))
     return markup
+
+def get_review_markup():
+    markup = ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row(KeyboardButton("✅ Confirm & Upload Now"))
+    markup.row(KeyboardButton("✏️ Edit Title"), KeyboardButton("✏️ Edit Description"))
+    markup.row(KeyboardButton("✏️ Edit Thumbnail"), KeyboardButton("✏️ Edit Pinned Comment"))
+    markup.row(KeyboardButton("❌ Cancel Upload"))
+    return markup
+
+def send_review_card(cid):
+    session = sessions.get(cid, {})
+    title = session.get('title', 'Not set')
+    desc = session.get('desc', 'Not set')
+    tags = session.get('tags', [])
+    tags_str = ", ".join(tags) if tags else "None"
+    thumb_status = "✅ Attached" if session.get('thumb_path') else "⏭️ None (Skipped)"
+    pinned_comment = session.get('pinned_comment') or "None (Skipped)"
+    channels = get_channels()
+    
+    # Truncate desc for clean review display
+    desc_preview = (desc[:150] + "...") if len(desc) > 150 else desc
+    
+    text = (
+        "📋 *Review Video Details Before Publishing:*\n\n"
+        f"📌 *Title:* {title}\n"
+        f"📝 *Description:* {desc_preview}\n"
+        f"🏷️ *Tags:* `{tags_str}`\n"
+        f"🖼️ *Thumbnail:* {thumb_status}\n"
+        f"💬 *Pinned Comment:* {pinned_comment}\n"
+        f"🔒 *Hold All Comments:* Yes (Active)\n"
+        f"📊 *Target Channels:* {len(channels)} channels\n\n"
+        "👉 *Ready to publish? Click '✅ Confirm & Upload Now' or select any item to edit:*"
+    )
+    sessions[cid]['step'] = 'in_review'
+    bot.send_message(cid, text, reply_markup=get_review_markup(), parse_mode='Markdown')
+
+# --- Handlers ---
 
 @bot.message_handler(commands=['start', 'help', 'menu'])
 def start_cmd(message):
@@ -232,22 +269,6 @@ def list_channels_cmd(message):
         
     bot.send_message(cid, text, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text in ["📹 Upload Video", "Upload Video", "/upload", "Yes, upload video"])
-def ask_video(message):
-    cid = message.chat.id
-    sessions.pop(cid, None)
-    channels = get_channels()
-    if not channels:
-        bot.send_message(cid, "⚠️ Please add at least one channel first using '➕ Add Channel'.", reply_markup=get_main_menu_markup())
-        return
-    sessions[cid] = {'step': 'awaiting_video'}
-    bot.send_message(
-        cid,
-        "📹 *Please send the Video file:*",
-        reply_markup=ReplyKeyboardRemove(),
-        parse_mode='Markdown'
-    )
-
 @bot.message_handler(commands=['addchannel', 'add_channel'])
 @bot.message_handler(func=lambda m: m.text in ["➕ Add Channel", "Add Channel", "Add New Channel"])
 def add_channel_prompt(message):
@@ -275,19 +296,23 @@ def add_channel_prompt(message):
     )
     bot.send_message(cid, text, reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown', disable_web_page_preview=True)
 
-@bot.message_handler(func=lambda m: m.text in ["❌ Cancel / Later", "No, later", "/cancel", "cancel", "Cancel"])
+@bot.message_handler(func=lambda m: m.text in ["❌ Cancel / Later", "No, later", "/cancel", "cancel", "Cancel", "❌ Cancel Upload"])
 def cancel_action(message):
     cid = message.chat.id
-    sessions.pop(cid, None)
+    session = sessions.pop(cid, None)
+    if session:
+        v = session.get('video_path')
+        t = session.get('thumb_path')
+        if v and os.path.exists(v): os.remove(v)
+        if t and os.path.exists(t): os.remove(t)
     bot.send_message(message.chat.id, "Operation cancelled. Ready whenever you are!", reply_markup=get_main_menu_markup())
 
-# Auth Code Processor with check against menu buttons
+# Auth Code Processor
 @bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_auth_code', content_types=['text'])
 def process_auth_code(message):
     cid = message.chat.id
     raw_text = message.text.strip()
     
-    # Check if user sent a menu action instead of code
     if raw_text in ["📹 Upload Video", "Upload Video", "Yes, upload video", "/upload"]:
         sessions.pop(cid, None)
         return ask_video(message)
@@ -364,7 +389,23 @@ def process_auth_code(message):
             parse_mode='Markdown'
         )
 
-# Video Receive Handler
+# Start Video Upload
+@bot.message_handler(func=lambda m: m.text in ["📹 Upload Video", "Upload Video", "/upload", "Yes, upload video"])
+def ask_video(message):
+    cid = message.chat.id
+    sessions.pop(cid, None)
+    channels = get_channels()
+    if not channels:
+        bot.send_message(cid, "⚠️ Please add at least one channel first using '➕ Add Channel'.", reply_markup=get_main_menu_markup())
+        return
+    sessions[cid] = {'step': 'awaiting_video'}
+    bot.send_message(
+        cid,
+        "📹 *Please send the Video file:*",
+        reply_markup=ReplyKeyboardRemove(),
+        parse_mode='Markdown'
+    )
+
 @bot.message_handler(content_types=['video', 'document'], func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_video')
 def receive_video(message):
     cid = message.chat.id
@@ -403,7 +444,7 @@ def receive_video(message):
     except Exception as e:
         bot.edit_message_text(f"❌ Download error: {e}", chat_id=cid, message_id=wait_msg.message_id)
 
-@bot.message_handler(content_types=['photo'], func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_thumb')
+@bot.message_handler(content_types=['photo'], func=lambda m: sessions.get(m.chat.id, {}).get('step') in ['awaiting_thumb', 'editing_thumb'])
 def receive_thumb(message):
     cid = message.chat.id
     file_id = message.photo[-1].file_id
@@ -415,8 +456,12 @@ def receive_thumb(message):
         f.write(downloaded)
         
     sessions[cid]['thumb_path'] = thumb_path
-    sessions[cid]['step'] = 'awaiting_title'
     
+    if sessions[cid].get('step') == 'editing_thumb':
+        bot.send_message(cid, "✅ *Thumbnail updated!*", parse_mode='Markdown')
+        return send_review_card(cid)
+        
+    sessions[cid]['step'] = 'awaiting_title'
     bot.send_message(
         cid,
         "✅ *Thumbnail saved!*\n\n"
@@ -438,10 +483,15 @@ def skip_thumb(message):
         parse_mode='Markdown'
     )
 
-@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_title', content_types=['text'])
+@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') in ['awaiting_title', 'editing_title'], content_types=['text'])
 def receive_title(message):
     cid = message.chat.id
     sessions[cid]['title'] = message.text.strip()
+    
+    if sessions[cid].get('step') == 'editing_title':
+        bot.send_message(cid, "✅ *Title updated!*", parse_mode='Markdown')
+        return send_review_card(cid)
+        
     sessions[cid]['step'] = 'awaiting_desc'
     bot.send_message(
         cid,
@@ -450,10 +500,15 @@ def receive_title(message):
         parse_mode='Markdown'
     )
 
-@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_desc', content_types=['text'])
+@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') in ['awaiting_desc', 'editing_desc'], content_types=['text'])
 def receive_desc(message):
     cid = message.chat.id
     sessions[cid]['desc'] = message.text.strip()
+    
+    if sessions[cid].get('step') == 'editing_desc':
+        bot.send_message(cid, "✅ *Description updated!*", parse_mode='Markdown')
+        return send_review_card(cid)
+        
     sessions[cid]['step'] = 'awaiting_tags'
     bot.send_message(
         cid,
@@ -483,24 +538,61 @@ def receive_tags(message):
         parse_mode='Markdown'
     )
 
-@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_pinned_comment', content_types=['text'])
-def receive_comment_and_execute(message):
+@bot.message_handler(func=lambda m: sessions.get(m.chat.id, {}).get('step') in ['awaiting_pinned_comment', 'editing_pinned_comment'], content_types=['text'])
+def receive_pinned_comment(message):
     cid = message.chat.id
     txt = message.text.strip()
     pinned_comment = None if txt.lower() == 'skip' else txt
+    sessions[cid]['pinned_comment'] = pinned_comment
     
+    if sessions[cid].get('step') == 'editing_pinned_comment':
+        bot.send_message(cid, "✅ *Pinned comment updated!*", parse_mode='Markdown')
+        
+    # Send Review & Confirm Card
+    send_review_card(cid)
+
+# --- Edit Handlers during Review ---
+
+@bot.message_handler(func=lambda m: m.text == "✏️ Edit Title" and sessions.get(m.chat.id, {}).get('step') == 'in_review')
+def prompt_edit_title(message):
+    cid = message.chat.id
+    sessions[cid]['step'] = 'editing_title'
+    bot.send_message(cid, "📝 Please send the *new Title*:", reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "✏️ Edit Description" and sessions.get(m.chat.id, {}).get('step') == 'in_review')
+def prompt_edit_desc(message):
+    cid = message.chat.id
+    sessions[cid]['step'] = 'editing_desc'
+    bot.send_message(cid, "📄 Please send the *new Description*:", reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "✏️ Edit Thumbnail" and sessions.get(m.chat.id, {}).get('step') == 'in_review')
+def prompt_edit_thumb(message):
+    cid = message.chat.id
+    sessions[cid]['step'] = 'editing_thumb'
+    bot.send_message(cid, "🖼️ Please send the *new Thumbnail (Photo)*:", reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown')
+
+@bot.message_handler(func=lambda m: m.text == "✏️ Edit Pinned Comment" and sessions.get(m.chat.id, {}).get('step') == 'in_review')
+def prompt_edit_comment(message):
+    cid = message.chat.id
+    sessions[cid]['step'] = 'editing_pinned_comment'
+    bot.send_message(cid, "📌 Please send the *new Pinned Comment* (or 'skip'):", reply_markup=ReplyKeyboardRemove(), parse_mode='Markdown')
+
+# Final Execution after Confirmation
+@bot.message_handler(func=lambda m: m.text == "✅ Confirm & Upload Now" and sessions.get(m.chat.id, {}).get('step') == 'in_review')
+def execute_upload_after_confirm(message):
+    cid = message.chat.id
     session = sessions[cid]
-    session['pinned_comment'] = pinned_comment
-    
     channels = get_channels()
+    
     if not channels:
-        bot.send_message(cid, "❌ No channels connected! Please authorize your channels first.")
+        bot.send_message(cid, "❌ No channels connected! Please add channels first.", reply_markup=get_main_menu_markup())
         return
         
     bot.send_message(
         cid,
-        f"🚀 *Starting video upload across {len(channels)} channel(s)...*\n"
-        "You will receive a detailed status summary for each channel below.",
+        f"🚀 *Publishing in progress across {len(channels)} channel(s)...*\n"
+        "Uploading video, setting thumbnail, pinning comment, and enabling 'Hold All'...",
+        reply_markup=ReplyKeyboardRemove(),
         parse_mode='Markdown'
     )
     
@@ -509,19 +601,28 @@ def receive_comment_and_execute(message):
     title = session['title']
     description = session['desc']
     tags = session['tags']
+    pinned_comment = session.get('pinned_comment')
+    
+    results = []
+    links_list = []
     
     for i, ch in enumerate(channels, 1):
         res = upload_to_channel_full(ch, video_path, thumb_path, title, description, tags, pinned_comment)
+        vid_id = res['video_id']
+        link = f"https://youtu.be/{vid_id}" if vid_id else "N/A"
+        
+        status_line = f"{i}. 🎬 *{res['channel_title']}:* {link}"
+        links_list.append(status_line)
         
         summary = (
             f"📢 *Channel [{i}/{len(channels)}]: {res['channel_title']}*\n\n"
             f"🎬 Video Upload: {'✅ Success' if res['video_uploaded'] else '❌ Failed'}\n"
-            f"🖼️ Thumbnail Update: {'✅ Success' if res['thumb_uploaded'] else ('⏭️ Skipped' if not thumb_path else '❌ Failed')}\n"
-            f"📝 Description Update: ✅ Success\n"
-            f"🏷️ Tags Update: ✅ Success ({len(tags)} tags)\n"
-            f"📌 Pinned Comment Update: {'✅ Success' if res['comment_posted'] else ('⏭️ Skipped' if not pinned_comment else '❌ Failed')}\n"
-            f"🔒 Pinned Comment Hold Success: {'✅ Hold All Active' if res['hold_active'] else '⚠️ Default'}\n\n"
-            f"🔗 Link: https://youtu.be/{res['video_id'] if res['video_id'] else 'N/A'}"
+            f"🖼️ Thumbnail: {'✅ Success' if res['thumb_uploaded'] else ('⏭️ Skipped' if not thumb_path else '❌ Failed')}\n"
+            f"📝 Description: ✅ Success\n"
+            f"🏷️ Tags: ✅ Success ({len(tags)} tags)\n"
+            f"📌 Pinned Comment: {'✅ Success' if res['comment_posted'] else ('⏭️ Skipped' if not pinned_comment else '❌ Failed')}\n"
+            f"🔒 Hold All Comments: {'✅ Active' if res['hold_active'] else '⚠️ Default'}\n\n"
+            f"🔗 Link: {link}"
         )
         bot.send_message(cid, summary, parse_mode='Markdown')
         
@@ -531,8 +632,15 @@ def receive_comment_and_execute(message):
     except Exception:
         pass
         
-    del sessions[cid]
-    bot.send_message(cid, "🎉 *Upload completed successfully on all channels!*", reply_markup=get_main_menu_markup(), parse_mode='Markdown')
+    sessions.pop(cid, None)
+    
+    final_recap = (
+        "🎉 *ALL CHANNELS UPLOADED SUCCESSFULLY!*\n\n"
+        "📺 *Direct Links for Quick Check:*\n"
+        + "\n".join(links_list) +
+        "\n\n👉 Click on any link above to view your published video!"
+    )
+    bot.send_message(cid, final_recap, reply_markup=get_main_menu_markup(), parse_mode='Markdown')
 
 # --- Health Check Server for Render ---
 class HealthHandler(BaseHTTPRequestHandler):
