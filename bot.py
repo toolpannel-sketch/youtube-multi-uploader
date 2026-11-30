@@ -177,10 +177,12 @@ def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, 
                 raise ce
             logging.warning(f"Could not check channel info on {ch_title}: {ce}")
 
-        # Ensure pinned comment / link is also preserved in description
+        # Place link / comment at the VERY TOP of description as requested
         final_desc = description
-        if pinned_comment and pinned_comment.strip() and pinned_comment.strip() not in final_desc:
-            final_desc = f"{description}\n\n📌 Link / Pinned Note:\n{pinned_comment.strip()}".strip()
+        if pinned_comment and pinned_comment.strip():
+            c_clean = pinned_comment.strip()
+            if c_clean not in final_desc:
+                final_desc = f"{c_clean}\n\n{description}".strip()
 
         body = {
             'snippet': {
