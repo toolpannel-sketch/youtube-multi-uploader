@@ -153,57 +153,95 @@ def post_pinned_comment_and_hold(youtube, video_id, comment_text):
     return bool(comment_id), hold_success
 
 def upload_to_channel_full(ch_data, video_path, thumb_path, title, description, tags, pinned_comment):
-    youtube = get_youtube_service(ch_data)
-    
-    body = {
-        'snippet': {
-            'title': title,
-            'description': description,
-            'tags': tags,
-            'categoryId': '22'
-        },
-        'status': {
-            'privacyStatus': 'public'
-        }
-    }
-    
-    media = MediaFileUpload(video_path, chunksize=1024*1024*5, resumable=True)
-    request = youtube.videos().insert(
-        part='snippet,status',
-        body=body,
-        media_body=media
-    )
-    
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        
-    video_id = response.get('id')
-    video_uploaded = bool(video_id)
-    
+    ch_title = ch_data.get("channel_title", "YouTube Channel")
+    video_id = None
+    video_uploaded = False
     thumb_uploaded = False
-    if thumb_path and os.path.exists(thumb_path) and video_id:
-        try:
-            youtube.thumbnails().set(
-                videoId=video_id,
-                media_body=MediaFileUpload(thumb_path)
-            ).execute()
-            thumb_uploaded = True
-        except Exception as e:
-            logging.error(f"Thumbnail error: {e}")
-            
+    thumb_status_str = "⏭️ Skipped"
     comment_posted = False
     hold_active = False
-    if video_id and pinned_comment:
-        comment_posted, hold_active = post_pinned_comment_and_hold(youtube, video_id, pinned_comment)
+    err_reason = None
+    
+    try:
+        youtube = get_youtube_service(ch_data)
+        
+        # Verify that channel actually exists on this account
+        try:
+            res_ch = youtube.channels().list(mine=True, part='id,snippet').execute()
+            items = res_ch.get('items', [])
+            if not items:
+                raise Exception("No YouTube channel found on this Google account. Please create a channel at youtube.com first.")
+            ch_title = items[0]['snippet']['title']
+        except Exception as ce:
+            if "No YouTube channel" in str(ce):
+                raise ce
+            logging.warning(f"Could not check channel info on {ch_title}: {ce}")
+
+        body = {
+            'snippet': {
+                'title': title,
+                'description': description,
+                'tags': tags,
+                'categoryId': '22'
+            },
+            'status': {
+                'privacyStatus': 'public'
+            }
+        }
+        
+        media = MediaFileUpload(video_path, chunksize=1024*1024*5, resumable=True)
+        request = youtube.videos().insert(
+            part='snippet,status',
+            body=body,
+            media_body=media
+        )
+        
+        response = None
+        while response is None:
+            status, response = request.next_chunk()
+            
+        video_id = response.get('id')
+        video_uploaded = bool(video_id)
+        
+        # Thumbnail upload with automatic phone verification fallback
+        if thumb_path and os.path.exists(thumb_path) and video_id:
+            try:
+                youtube.thumbnails().set(
+                    videoId=video_id,
+                    media_body=MediaFileUpload(thumb_path)
+                ).execute()
+                thumb_uploaded = True
+                thumb_status_str = "✅ Success"
+            except Exception as e:
+                err_t = str(e)
+                if "not eligible" in err_t.lower() or "403" in err_t or "permission" in err_t.lower():
+                    thumb_status_str = "⏭️ Skipped (Phone verification required for custom thumbnail)"
+                else:
+                    thumb_status_str = f"⏭️ Skipped ({err_t[:30]})"
+                logging.warning(f"Thumbnail skipped on {ch_title}: {thumb_status_str}")
+        elif not thumb_path:
+            thumb_status_str = "⏭️ Skipped (None attached)"
+            
+        if video_id and pinned_comment:
+            comment_posted, hold_active = post_pinned_comment_and_hold(youtube, video_id, pinned_comment)
+            
+    except Exception as e:
+        err_reason = str(e)
+        if "quotaExceeded" in err_reason:
+            err_reason = "Daily YouTube API quota reached (10,000 units/day)"
+        elif "uploadLimitExceeded" in err_reason:
+            err_reason = "Daily upload limit reached on this channel"
+        logging.error(f"Upload failed for {ch_title}: {err_reason}")
         
     return {
-        "channel_title": ch_data.get("channel_title", "YouTube Channel"),
+        "channel_title": ch_title,
         "video_id": video_id,
         "video_uploaded": video_uploaded,
         "thumb_uploaded": thumb_uploaded,
+        "thumb_status_str": thumb_status_str,
         "comment_posted": comment_posted,
-        "hold_active": hold_active
+        "hold_active": hold_active,
+        "error": err_reason
     }
 
 # --- Telegram Bot Menus ---
@@ -653,43 +691,59 @@ def execute_upload_after_confirm(message):
         bot.send_message(cid, "❌ No channels connected! Please add channels first.", reply_markup=get_main_menu_markup())
         return
         
+    video_path = session.get('video_path')
+    if not video_path or not os.path.exists(video_path):
+        bot.send_message(cid, "⚠️ Video file not found or expired. Please upload the video again using 📹 Upload Video.", reply_markup=get_main_menu_markup())
+        sessions.pop(cid, None)
+        return
+        
+    thumb_path = session.get('thumb_path')
+    title = session.get('title', 'Untitled Video')
+    description = session.get('desc', '')
+    tags = session.get('tags', [])
+    pinned_comment = session.get('pinned_comment')
+    
     bot.send_message(
         cid,
-        f"🚀 <b>Publishing in progress across {len(channels)} channel(s)...</b>\n"
-        "Uploading video, setting thumbnail, pinning comment, and enabling 'Hold All'...",
+        f"🚀 <b>Publishing in progress across {len(channels)} channel(s)...</b>\n\n"
+        "Uploading video, applying thumbnail (if verified), pinning comment, and enabling 'Hold All'.\n"
+        "You will receive an update as each channel finishes!",
         reply_markup=ReplyKeyboardRemove(),
         parse_mode='HTML'
     )
     
-    video_path = session['video_path']
-    thumb_path = session.get('thumb_path')
-    title = session['title']
-    description = session['desc']
-    tags = session['tags']
-    pinned_comment = session.get('pinned_comment')
-    
     links_list = []
+    success_count = 0
     
     for i, ch in enumerate(channels, 1):
         ch_name = ch.get("channel_title", f"Channel #{i}")
         res = upload_to_channel_full(ch, video_path, thumb_path, title, description, tags, pinned_comment)
         vid_id = res['video_id']
-        link = f"https://youtu.be/{vid_id}" if vid_id else "N/A"
+        actual_name = res.get('channel_title', ch_name)
         
-        status_line = f"{i}. 🎬 <b>{html.escape(ch_name)}:</b> {link}"
-        links_list.append(status_line)
-        
+        if vid_id:
+            success_count += 1
+            link = f"https://youtu.be/{vid_id}"
+            status_line = f"{i}. 🎬 <b>{html.escape(actual_name)}:</b> {link}"
+            links_list.append(status_line)
+            link_str = f"🔗 Link: <a href=\"{link}\">{link}</a>"
+        else:
+            link = "N/A"
+            status_line = f"{i}. 🎬 <b>{html.escape(actual_name)}:</b> ❌ Failed ({res.get('error', 'Error')})"
+            links_list.append(status_line)
+            link_str = f"⚠️ Reason: {html.escape(str(res.get('error', 'Failed')))}"
+            
         summary = (
-            f"📢 <b>Channel [{i}/{len(channels)}]: {html.escape(ch_name)}</b>\n\n"
+            f"📢 <b>Channel [{i}/{len(channels)}]: {html.escape(actual_name)}</b>\n\n"
             f"🎬 Video Upload: {'✅ Success' if res['video_uploaded'] else '❌ Failed'}\n"
-            f"🖼️ Thumbnail: {'✅ Success' if res['thumb_uploaded'] else ('⏭️ Skipped' if not thumb_path else '❌ Failed')}\n"
-            f"📝 Description: ✅ Success\n"
-            f"🏷️ Tags: ✅ Success ({len(tags)} tags)\n"
-            f"📌 Pinned Comment: {'✅ Success' if res['comment_posted'] else ('⏭️ Skipped' if not pinned_comment else '❌ Failed')}\n"
+            f"🖼️ Thumbnail: {res.get('thumb_status_str', '⏭️ Skipped')}\n"
+            f"📝 Description: {'✅ Success' if res['video_uploaded'] else '⏭️ Skipped'}\n"
+            f"🏷️ Tags: {'✅ Success (' + str(len(tags)) + ' tags)' if res['video_uploaded'] else '⏭️ Skipped'}\n"
+            f"📌 Pinned Comment: {'✅ Success' if res['comment_posted'] else ('⏭️ Skipped' if not pinned_comment else '⚠️ Failed')}\n"
             f"🔒 Hold All Comments: {'✅ Active' if res['hold_active'] else '⚠️ Default'}\n\n"
-            f"🔗 Link: {link}"
+            f"{link_str}"
         )
-        bot.send_message(cid, summary, parse_mode='HTML')
+        bot.send_message(cid, summary, parse_mode='HTML', disable_web_page_preview=False)
         
     try:
         if video_path and os.path.exists(video_path): os.remove(video_path)
@@ -699,13 +753,14 @@ def execute_upload_after_confirm(message):
         
     sessions.pop(cid, None)
     
+    header = f"🎉 <b>PUBLISHING COMPLETE! ({success_count}/{len(channels)} Successful)</b>\n\n" if success_count > 0 else "⚠️ <b>PUBLISHING ATTEMPT FINISHED</b>\n\n"
     final_recap = (
-        "🎉 <b>ALL CHANNELS UPLOADED SUCCESSFULLY!</b>\n\n"
-        "📺 <b>Direct Links for Quick Check:</b>\n"
+        header +
+        "📺 <b>Direct Links / Summary:</b>\n"
         + "\n".join(links_list) +
         "\n\n👉 Click on any link above to view your published video!"
     )
-    bot.send_message(cid, final_recap, reply_markup=get_main_menu_markup(), parse_mode='HTML')
+    bot.send_message(cid, final_recap, reply_markup=get_main_menu_markup(), parse_mode='HTML', disable_web_page_preview=False)
 
 # --- Lightweight Health Check Server for Render & Cron-job.org ---
 class HealthHandler(BaseHTTPRequestHandler):
