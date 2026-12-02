@@ -21,6 +21,9 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9213376260:AAF1DgMsR3awOVIzxqOGB-JynpdCKOkij8I")
 RENDER_TOKEN = os.getenv("RENDER_TOKEN", "rnd_nq6VdyD11LwWQbxba4l2Q7xlou7j")
 RENDER_SERVICE_ID = os.getenv("RENDER_SERVICE_ID", "srv-dc6ierp7lnhs73f97kkg")
+TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
+TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
+telethon_lock = threading.Lock()
 
 CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "1069464746551-aihuvrbb8emc11rqjk20kmb8quv7443u.apps.googleusercontent.com")
 CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
@@ -94,16 +97,13 @@ def save_channels_everywhere(channels):
                 'Accept': 'application/json',
                 'Content-Type': 'application/json'
             }
-            payload = [
-                {'key': 'BOT_TOKEN', 'value': BOT_TOKEN},
-                {'key': 'CHANNELS_JSON', 'value': json.dumps(channels)},
-                {'key': 'GOOGLE_CLIENT_ID', 'value': CLIENT_ID},
-                {'key': 'GOOGLE_CLIENT_SECRET', 'value': CLIENT_SECRET},
-                {'key': 'RENDER_TOKEN', 'value': RENDER_TOKEN},
-                {'key': 'RENDER_SERVICE_ID', 'value': RENDER_SERVICE_ID}
-            ]
-            requests.put(f'https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars', headers=headers, json=payload, timeout=5)
-            logging.info("Updated Render env-vars with new channels.")
+            requests.put(
+                f'https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars/CHANNELS_JSON',
+                headers=headers,
+                json={'value': json.dumps(channels)},
+                timeout=10
+            )
+            logging.info("Updated Render CHANNELS_JSON env-var with new channels.")
         except Exception as e:
             logging.error(f"Failed to update Render env-vars: {e}")
 
@@ -386,7 +386,11 @@ def cancel_action(message):
 
 # Global Auth Code Processor (detects code= anywhere or 4/ or awaiting state)
 @bot.message_handler(func=lambda m: (
-    ("code=" in m.text or "localhost" in m.text or m.text.strip().startswith("4/") or m.text.strip().startswith("4%2F") or sessions.get(m.chat.id, {}).get('step') == 'awaiting_auth_code')
+    sessions.get(m.chat.id, {}).get('step') not in (
+        'awaiting_video', 'awaiting_title', 'awaiting_desc', 'awaiting_tags',
+        'awaiting_pinned_comment', 'editing_title', 'editing_desc', 'editing_pinned_comment'
+    )
+    and ("code=" in m.text or "localhost" in m.text or m.text.strip().startswith("4/") or m.text.strip().startswith("4%2F") or sessions.get(m.chat.id, {}).get('step') == 'awaiting_auth_code')
     and m.text not in [
         "📹 Upload Video", "Upload Video", "Yes, upload video", "/upload",
         "📢 View Channels", "Channels", "View Channels", "/channels",
@@ -503,49 +507,218 @@ def ask_video(message):
     sessions[cid] = {'step': 'awaiting_video'}
     bot.send_message(
         cid,
-        "📹 <b>Please send the Video file:</b>",
+        "📹 <b>Please send the Video file:</b>\n\n"
+        "💡 <i>For large 720p / 1080p videos (&gt;20 MB):</i>\n"
+        "• Paste a <b>Google Drive link</b> (Anyone with link) or <b>Direct Video URL</b>, OR\n"
+        "• Send directly in Telegram (if MTProto large-file keys are active).",
         reply_markup=ReplyKeyboardRemove(),
         parse_mode='HTML'
+    )
+
+def download_telegram_bot_api_stream(file_id, dest_path):
+    file_info = bot.get_file(file_id)
+    file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}"
+    with requests.get(file_url, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+def download_telegram_mtproto(chat_id, message_id, dest_path):
+    if not (TELEGRAM_API_ID and TELEGRAM_API_HASH):
+        raise RuntimeError("MTPROTO_NOT_CONFIGURED")
+    import asyncio
+    from telethon import TelegramClient
+
+    async def _fetch():
+        session_name = os.path.join(TEMP_DIR, "telethon_bot_session")
+        client = TelegramClient(session_name, int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
+        await client.start(bot_token=BOT_TOKEN)
+        try:
+            msg = await client.get_messages(chat_id, ids=message_id)
+            if not msg or not msg.media:
+                raise RuntimeError("Could not locate video media in Telegram message.")
+            await client.download_media(msg, file=dest_path)
+        finally:
+            await client.disconnect()
+
+    with telethon_lock:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(_fetch())
+        finally:
+            loop.close()
+
+def extract_gdrive_file_id(url):
+    patterns = [
+        r"drive\.google\.com/file/d/([a-zA-Z0-9_-]+)",
+        r"drive\.google\.com/open\?id=([a-zA-Z0-9_-]+)",
+        r"drive\.google\.com/uc\?.*id=([a-zA-Z0-9_-]+)",
+        r"drive\.usercontent\.google\.com/download\?.*id=([a-zA-Z0-9_-]+)",
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    return None
+
+def download_video_from_url(url, dest_path):
+    url = url.strip()
+    sess = requests.Session()
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    gdrive_id = extract_gdrive_file_id(url)
+    if gdrive_id:
+        dl_url = f"https://drive.usercontent.google.com/download?id={gdrive_id}&export=download&confirm=t"
+    elif "dropbox.com" in url:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        qs["dl"] = ["1"]
+        dl_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+    else:
+        dl_url = url
+
+    with sess.get(dl_url, headers=headers, stream=True, timeout=300, allow_redirects=True) as r:
+        r.raise_for_status()
+        ctype = r.headers.get("Content-Type", "").lower()
+        if "text/html" in ctype:
+            html_text = r.text
+            m_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', html_text)
+            m_confirm = re.search(r'name="confirm"\s+value="([^"]+)"', html_text)
+            if gdrive_id and m_uuid:
+                confirm_val = m_confirm.group(1) if m_confirm else "t"
+                dl_url2 = (
+                    f"https://drive.usercontent.google.com/download?id={gdrive_id}"
+                    f"&export=download&confirm={confirm_val}&uuid={m_uuid.group(1)}"
+                )
+                with sess.get(dl_url2, headers=headers, stream=True, timeout=300, allow_redirects=True) as r2:
+                    r2.raise_for_status()
+                    if "text/html" in r2.headers.get("Content-Type", "").lower():
+                        raise RuntimeError("Google Drive link returned a webpage. Make sure sharing is set to 'Anyone with the link'.")
+                    with open(dest_path, "wb") as f:
+                        for chunk in r2.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                    return
+            raise RuntimeError("URL returned a webpage instead of a video. Make sure the link is public ('Anyone with the link') or a direct .mp4 link.")
+
+        with open(dest_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+def finish_video_download(cid, wait_msg_id, video_path):
+    size_mb = os.path.getsize(video_path) / (1024 * 1024)
+    if size_mb < 0.01:
+        raise RuntimeError("Downloaded file is empty (0 bytes).")
+    sessions[cid]['video_path'] = video_path
+    sessions[cid]['step'] = 'awaiting_thumb'
+
+    markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    markup.add(KeyboardButton("/skip (upload without thumbnail)"))
+
+    bot.edit_message_text(
+        f"✅ <b>Video received ({size_mb:.1f} MB)!</b>\n\n"
+        "🖼️ Now send the <b>Thumbnail (Image)</b>\n"
+        "(or tap /skip below to continue without a thumbnail):",
+        chat_id=cid,
+        message_id=wait_msg_id,
+        parse_mode='HTML'
+    )
+    bot.send_message(cid, "Choose an option:", reply_markup=markup)
+
+def format_big_file_help(file_size_bytes=None):
+    size_str = f" ({file_size_bytes / (1024 * 1024):.1f} MB)" if file_size_bytes else ""
+    return (
+        f"⚠️ <b>Video is larger than Telegram's 20 MB Bot limit{size_str}!</b>\n\n"
+        "👉 <b>How to upload this 720p / 1080p video right now:</b>\n"
+        "1️⃣ Upload the video to <b>Google Drive</b> (set sharing to <i>Anyone with the link</i>) and <b>paste the link directly here</b>!\n"
+        "2️⃣ <i>Or</i> send a 480p version (&lt;20 MB) directly here.\n\n"
+        "<i>(Tip: Add <code>TELEGRAM_API_ID</code> &amp; <code>TELEGRAM_API_HASH</code> from my.telegram.org to unlock direct 2 GB Telegram downloads.)</i>"
     )
 
 @bot.message_handler(content_types=['video', 'document'], func=lambda m: sessions.get(m.chat.id, {}).get('step') == 'awaiting_video')
 def receive_video(message):
     cid = message.chat.id
     file_id = None
-    
+    file_size = None
+
     if message.content_type == 'video':
         file_id = message.video.file_id
+        file_size = message.video.file_size
     elif message.content_type == 'document' and message.document.mime_type and 'video' in message.document.mime_type:
         file_id = message.document.file_id
+        file_size = message.document.file_size
     else:
-        bot.reply_to(message, "Please send a valid video file.")
+        bot.reply_to(message, "Please send a valid video file or paste a Google Drive / direct video link.")
         return
-        
+
     wait_msg = bot.reply_to(message, "📥 Downloading video, please wait...")
+    video_path = os.path.join(TEMP_DIR, f"{cid}_video.mp4")
+
     try:
-        file_info = bot.get_file(file_id)
-        downloaded = bot.download_file(file_info.file_path)
-        video_path = os.path.join(TEMP_DIR, f"{cid}_video.mp4")
-        with open(video_path, 'wb') as f:
-            f.write(downloaded)
-            
-        sessions[cid]['video_path'] = video_path
-        sessions[cid]['step'] = 'awaiting_thumb'
-        
-        markup = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-        markup.add(KeyboardButton("/skip (upload without thumbnail)"))
-        
-        bot.edit_message_text(
-            "✅ <b>Video received!</b>\n\n"
-            "🖼️ Now send the <b>Thumbnail (Image)</b>\n"
-            "(or tap /skip below to continue without a thumbnail):",
-            chat_id=cid,
-            message_id=wait_msg.message_id,
-            parse_mode='HTML'
-        )
-        bot.send_message(cid, "Choose an option:", reply_markup=markup)
+        if file_size and file_size > 19.5 * 1024 * 1024:
+            if TELEGRAM_API_ID and TELEGRAM_API_HASH:
+                bot.edit_message_text(
+                    f"📥 Downloading large video ({file_size / (1024 * 1024):.1f} MB) via MTProto, please wait...",
+                    chat_id=cid,
+                    message_id=wait_msg.message_id
+                )
+                download_telegram_mtproto(cid, message.message_id, video_path)
+            else:
+                bot.edit_message_text(
+                    format_big_file_help(file_size),
+                    chat_id=cid,
+                    message_id=wait_msg.message_id,
+                    parse_mode='HTML'
+                )
+                return
+        else:
+            try:
+                download_telegram_bot_api_stream(file_id, video_path)
+            except Exception as e_botapi:
+                if "file is too big" in str(e_botapi).lower():
+                    if TELEGRAM_API_ID and TELEGRAM_API_HASH:
+                        download_telegram_mtproto(cid, message.message_id, video_path)
+                    else:
+                        bot.edit_message_text(
+                            format_big_file_help(file_size),
+                            chat_id=cid,
+                            message_id=wait_msg.message_id,
+                            parse_mode='HTML'
+                        )
+                        return
+                else:
+                    raise e_botapi
+
+        finish_video_download(cid, wait_msg.message_id, video_path)
     except Exception as e:
         bot.edit_message_text(f"❌ Download error: {html.escape(str(e))}", chat_id=cid, message_id=wait_msg.message_id)
+
+@bot.message_handler(
+    func=lambda m: (
+        sessions.get(m.chat.id, {}).get('step') == 'awaiting_video'
+        and m.text
+        and ('http://' in m.text or 'https://' in m.text)
+    ),
+    content_types=['text']
+)
+def receive_video_url(message):
+    cid = message.chat.id
+    m_url = re.search(r'https?://\S+', message.text.strip())
+    if not m_url:
+        bot.reply_to(message, "Please send a valid video URL or video file.")
+        return
+    url = m_url.group(0)
+    wait_msg = bot.reply_to(message, "📥 Downloading video from link, please wait (large 720p/1080p files may take a moment)...")
+    video_path = os.path.join(TEMP_DIR, f"{cid}_video.mp4")
+    try:
+        download_video_from_url(url, video_path)
+        finish_video_download(cid, wait_msg.message_id, video_path)
+    except Exception as e:
+        bot.edit_message_text(f"❌ Link download error: {html.escape(str(e))}", chat_id=cid, message_id=wait_msg.message_id)
 
 @bot.message_handler(content_types=['photo'], func=lambda m: sessions.get(m.chat.id, {}).get('step') in ['awaiting_thumb', 'editing_thumb'])
 def receive_thumb(message):
